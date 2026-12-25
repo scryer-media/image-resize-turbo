@@ -11,14 +11,14 @@
 //! Source rows arrive one at a time through [`OpaqueResize::push`], as RGBA
 //! or as RGB. Alpha comes out as 255, so the across pass keeps only the three
 //! colour sums, the ring holds three lanes a pixel and the down pass makes
-//! three bytes a pixel, spread to RGBA with alpha 255. Only the portable
-//! kernel, which reads RGB rows as three bytes a pixel, filters an RGBA
-//! row's alpha with the rest, and writes 255 over it.
+//! three bytes a pixel, spread to RGBA with alpha 255. A size that is the
+//! source's own takes its rows as they are.
 
 use crate::{
     Kernel, PixelLayout, ResizeError, ResizeOptions, RgbaImage, SinkError,
+    down::{Accumulate, Down, Finished, accumulate_scalar},
     memory::{self, Kind},
-    taps::{FixedTaps, PairedTaps, WEIGHT_BITS, fixed_taps, paired_taps},
+    taps::{FixedTaps, Layout, PairedTaps, WEIGHT_BITS, paired_taps, shared_taps},
 };
 
 /// Takes the finished rows of one size of an [`OpaqueResize`], so that nothing
@@ -35,9 +35,10 @@ pub trait RowSink {
 
 /// Where a target's finished rows go.
 enum Output<'s> {
-    /// Into one RGBA8 picture, alpha 255.
-    Picture(Vec<u8>),
-    /// To a sink, as they are made. Only for a source pushed as RGB.
+    /// Into one RGBA8 picture, alpha 255, of as many bytes. It is made when its
+    /// first row is.
+    Picture { data: Vec<u8>, len: usize },
+    /// To a sink, as they are made.
     Rows(&'s mut dyn RowSink),
 }
 
@@ -45,31 +46,22 @@ impl Output<'_> {
     /// Row `y` of the target, as RGB.
     fn put(&mut self, passes: &Passes, y: usize, rgb: &[u8]) -> Result<(), ResizeError> {
         match self {
-            Self::Picture(out) => {
-                let row = rgb.len() / 3 * 4;
-                (passes.widen)(rgb, &mut out[y * row..][..row]);
+            Self::Picture { data, len } => {
+                (passes.widen)(rgb, picture_row(data, *len, y, rgb.len() / 3 * 4));
                 Ok(())
             }
             Self::Rows(sink) => sink.push_row(rgb).map_err(ResizeError::Sink),
         }
     }
-
-    /// The picture, for rows that are made as RGBA.
-    fn picture(&mut self) -> &mut [u8] {
-        match self {
-            Self::Picture(out) => out,
-            // `OpaqueResize::with_sinks` takes RGB rows alone, which no kernel
-            // makes RGBA of.
-            Self::Rows(_) => unreachable!("RGBA rows for a sink"),
-        }
-    }
 }
 
-/// Alpha 255 for a row of RGBA whose source may have had another.
-fn fill_alpha(rgba: &mut [u8]) {
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel[3] = 255;
+/// Row `y`, of `row` bytes, of a picture of `len` bytes that is made when its
+/// first row is.
+pub(crate) fn picture_row(data: &mut Vec<u8>, len: usize, y: usize, row: usize) -> &mut [u8] {
+    if data.is_empty() {
+        *data = vec![0; len];
     }
+    &mut data[y * row..][..row]
 }
 
 /// Fractional bits of a ring sample: one level is `1 << RING_BITS`.
@@ -88,7 +80,9 @@ pub(crate) struct Paired {
     pair4: fn(&[u8], &mut [i16]),
     /// An RGB row to its pairs, the fourth channel left as it is (zero).
     pair3: fn(&[u8], &mut [i16]),
-    /// Across from the pairs, keeping four sums per output pixel.
+    /// Across from the pairs, keeping four sums per output pixel; the tests
+    /// alone look at the fourth.
+    #[cfg_attr(not(test), allow(dead_code))]
     across4: fn(&PairedTaps, &[i16], &mut [i16]),
     /// Across from the pairs, keeping the first three sums.
     across3: fn(&PairedTaps, &[i16], &mut [i16]),
@@ -108,22 +102,11 @@ pub(crate) fn pair_row_scalar<const L: usize>(row: &[u8], out: &mut [i16]) {
 /// How a kernel's across pass reads a source row.
 #[derive(Clone, Copy)]
 pub(crate) enum Across {
-    /// Straight from the source bytes.
-    Bytes {
-        /// RGBA: taps, source row, ring row.
-        four: fn(&FixedTaps, &[u8], &mut [i16]),
-        /// RGB: taps, source row, ring row.
-        three: fn(&FixedTaps, &[u8], &mut [i16]),
-    },
     /// From the row paired once.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     Paired(Paired),
     /// Straight from the source bytes, keeping only the three colour sums
     /// of each output pixel whether the row is RGBA or RGB.
-    #[cfg_attr(
-        not(any(target_arch = "aarch64", target_arch = "x86_64")),
-        allow(dead_code)
-    )]
     Colour {
         /// RGBA: taps, source row, ring row.
         four: fn(&FixedTaps, &[u8], &mut [i16]),
@@ -141,16 +124,30 @@ pub(crate) struct Passes {
     /// (offsets into the ring) and their weights.
     #[allow(clippy::type_complexity)]
     pub(crate) down: fn(&[i16], &[usize], &[i16], &mut [u8]),
+    /// Filtered rows added to a row of sums.
+    pub(crate) accumulate: Accumulate,
+    /// A row of single samples: taps, source row, ring row.
+    pub(crate) plane: fn(&FixedTaps, &[u8], &mut [i16]),
     /// RGB bytes spread to RGBA with alpha 255.
     widen: fn(&[u8], &mut [u8]),
 }
 
+impl Passes {
+    /// Whether each source row is first converted to pairs, which the resize
+    /// then holds.
+    pub(crate) fn reads_pairs(&self) -> bool {
+        matches!(self.across, Across::Paired(_))
+    }
+}
+
 const SCALAR_PASSES: Passes = Passes {
-    across: Across::Bytes {
-        four: across_scalar::<4>,
+    across: Across::Colour {
+        four: across_colours_scalar::<4, 3>,
         three: across_scalar::<3>,
     },
     down: down_scalar,
+    accumulate: accumulate_scalar,
+    plane: across_scalar::<1>,
     widen: rgb_to_rgba_scalar,
 };
 
@@ -177,20 +174,24 @@ impl Kernel {
 }
 
 pub(crate) fn across_scalar<const L: usize>(taps: &FixedTaps, source: &[u8], out: &mut [i16]) {
-    for ((&start, weights), out) in taps
-        .starts
-        .iter()
-        .zip(taps.weights.chunks_exact(taps.len))
-        .zip(out.as_chunks_mut::<L>().0)
-    {
-        *out = across_one::<L>(&source[start * L..][..taps.len * L], weights);
+    across_colours_scalar::<L, L>(taps, source, out);
+}
+
+/// Across from `B`-byte pixels, keeping the sums of the first `L` bytes.
+fn across_colours_scalar<const B: usize, const L: usize>(
+    taps: &FixedTaps,
+    source: &[u8],
+    out: &mut [i16],
+) {
+    for ((start, weights), out) in taps.windows().zip(out.as_chunks_mut::<L>().0) {
+        *out = across_one::<B, L>(&source[start * B..][..taps.len * B], weights);
     }
 }
 
-/// One output pixel's across sum from its window of `L`-byte pixels.
-fn across_one<const L: usize>(pixels: &[u8], weights: &[i16]) -> [i16; L] {
+/// One output pixel's across sums from its window of `B`-byte pixels.
+fn across_one<const B: usize, const L: usize>(pixels: &[u8], weights: &[i16]) -> [i16; L] {
     let mut sum = [0i32; L];
-    for (pixel, &w) in pixels.as_chunks::<L>().0.iter().zip(weights) {
+    for (pixel, &w) in pixels.as_chunks::<B>().0.iter().zip(weights) {
         for c in 0..L {
             sum[c] += i32::from(pixel[c]) * i32::from(w);
         }
@@ -228,9 +229,50 @@ fn narrow_byte(sum: i32) -> u8 {
         .clamp(0, 255) as u8
 }
 
-/// A ring sample straight to a byte, for an axis left at its size.
-pub(crate) fn ring_to_byte(sample: i16) -> u8 {
+/// A ring sample straight to a byte, for a height left as it is.
+fn ring_to_byte(sample: i16) -> u8 {
     ((i32::from(sample) + RING_BIAS + (1 << (RING_BITS - 1))) >> RING_BITS).clamp(0, 255) as u8
+}
+
+/// A source row to ring samples, for a width left as it is: the first `L` bytes
+/// of each of its `B`-byte pixels.
+pub(crate) fn bytes_to_ring<const B: usize, const L: usize>(source: &[u8], ring: &mut [i16]) {
+    for (out, pixel) in ring
+        .as_chunks_mut::<L>()
+        .0
+        .iter_mut()
+        .zip(source.as_chunks::<B>().0)
+    {
+        for (out, &byte) in out.iter_mut().zip(pixel) {
+            *out = ((i32::from(byte) << RING_BITS) - RING_BIAS) as i16;
+        }
+    }
+}
+
+/// A finished row of ring samples or sums to bytes.
+pub(crate) fn finish_row(passes: &Passes, finished: Finished<'_>, out: &mut [u8]) {
+    match finished {
+        Finished::Row(row) => {
+            for (out, &sample) in out.iter_mut().zip(row) {
+                *out = ring_to_byte(sample);
+            }
+        }
+        // `whole` is for weights above one, which 14 bits leave room for.
+        Finished::Window {
+            ring,
+            rows,
+            weights,
+            whole: _,
+        } => (passes.down)(ring, rows, weights, out),
+        Finished::Sums(sums) => {
+            // The arithmetic of `narrow_byte`, whose sums an `i32` holds with
+            // all that is added to them, as the vector down passes rely on.
+            const ADD: i32 = (RING_BIAS << WEIGHT_BITS) + (1 << (WEIGHT_BITS + RING_BITS - 1));
+            for (out, &sum) in out.iter_mut().zip(&*sums) {
+                *out = ((sum + ADD) >> (WEIGHT_BITS + RING_BITS)).clamp(0, 255) as u8;
+            }
+        }
+    }
 }
 
 /// RGB bytes spread to RGBA with alpha 255.
@@ -245,25 +287,27 @@ pub(crate) fn rgb_to_rgba_scalar(rgb: &[u8], rgba: &mut [u8]) {
     }
 }
 
-struct Target<'s> {
-    passes: Passes,
-    /// Bytes per source pixel.
-    source_lanes: usize,
-    /// Ring samples per output pixel: three, or four for an RGBA row the
-    /// kernel cannot read three lanes from.
-    lanes: usize,
+/// The first three bytes of each RGBA pixel.
+fn rgba_to_rgb(rgba: &[u8], rgb: &mut [u8]) {
+    for (to, from) in rgb
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .zip(rgba.as_chunks::<4>().0)
+    {
+        *to = [from[0], from[1], from[2]];
+    }
+}
+
+pub(crate) struct Target<'s> {
+    layout: PixelLayout,
     width: usize,
     height: usize,
+    /// None when the width stays.
     across: Option<AcrossTaps>,
-    down: Option<FixedTaps>,
-    /// Rows filtered across, `width * lanes` samples each, by source row
-    /// modulo `ring_rows`.
-    ring: Vec<i16>,
-    ring_rows: usize,
-    /// Each ring row's offset for the output row being made, reused.
-    rows: Vec<usize>,
-    next: usize,
-    /// One RGB output row before it is spread to RGBA; empty for RGBA.
+    /// None when the size is the source's own.
+    down: Option<Down>,
+    /// One RGB output row, unless every row of the source is one.
     rgb: Vec<u8>,
     out: Output<'s>,
 }
@@ -277,134 +321,84 @@ enum AcrossTaps {
 impl<'s> Target<'s> {
     /// Into a picture, or to `sink` when there is one.
     fn new(
-        passes: Passes,
+        passes: &Passes,
         layout: PixelLayout,
         source: (u32, u32),
-        (width, height): (u32, u32),
+        size: (u32, u32),
         sink: Option<&'s mut dyn RowSink>,
     ) -> Self {
-        let across = (width != source.0).then(|| match passes.across {
-            Across::Bytes { .. } | Across::Colour { .. } => {
-                AcrossTaps::Bytes(fixed_taps(source.0, width, true))
+        let across = (size.0 != source.0).then(|| match passes.across {
+            Across::Colour { .. } => {
+                AcrossTaps::Bytes(shared_taps(source.0, size.0, Layout::Fours))
             }
-            Across::Paired(_) => AcrossTaps::Paired(paired_taps(source.0, width)),
+            Across::Paired(_) => AcrossTaps::Paired(paired_taps(source.0, size.0)),
         });
-        let down = (height != source.1).then(|| fixed_taps(source.1, height, false));
-        let ring_rows = down.as_ref().map_or(1, |taps| taps.len);
-        let (width, height) = (width as usize, height as usize);
-        let source_lanes = layout.bytes_per_pixel();
-        let lanes = match (layout, passes.across) {
-            (PixelLayout::Rgba, Across::Bytes { .. }) => 4,
-            _ => 3,
-        };
+        let (width, height) = (size.0 as usize, size.1 as usize);
+        let down =
+            (size != source).then(|| Down::new((source.1, size.1), width * 3, WEIGHT_BITS, false));
+        let as_it_is = down.is_none() && layout == PixelLayout::Rgb;
         Self {
-            passes,
-            source_lanes,
-            lanes,
+            layout,
             width,
             height,
             across,
             down,
-            ring: vec![0; ring_rows * width * lanes],
-            ring_rows,
-            rows: Vec::with_capacity(ring_rows),
-            next: 0,
-            rgb: if lanes == 3 {
-                vec![0; width * 3]
-            } else {
-                Vec::new()
-            },
+            rgb: vec![0; if as_it_is { 0 } else { width * 3 }],
             out: match sink {
                 Some(sink) => Output::Rows(sink),
-                None => Output::Picture(vec![0; width * height * 4]),
+                None => Output::Picture {
+                    data: Vec::new(),
+                    len: width * height * 4,
+                },
             },
         }
     }
 
     /// Source row `y`: its bytes and its pairs (when the kernel reads
     /// those).
-    fn push(&mut self, y: usize, source: &[u8], pairs: &[i16]) -> Result<(), ResizeError> {
-        let len = self.width * self.lanes;
-        let slot = (y % self.ring_rows) * len;
-        let filtered = &mut self.ring[slot..slot + len];
-        match (&self.across, self.passes.across) {
-            (Some(AcrossTaps::Bytes(taps)), Across::Bytes { four, three }) => {
-                if self.lanes == 4 {
-                    four(taps, source, filtered)
-                } else {
-                    three(taps, source, filtered)
+    fn push(
+        &mut self,
+        passes: &Passes,
+        y: usize,
+        source: &[u8],
+        pairs: &[i16],
+    ) -> Result<(), ResizeError> {
+        let Self { rgb, out, .. } = self;
+        let Some(down) = &mut self.down else {
+            return match self.layout {
+                PixelLayout::Rgb => out.put(passes, y, source),
+                PixelLayout::Rgba => {
+                    rgba_to_rgb(source, rgb);
+                    out.put(passes, y, rgb)
                 }
+            };
+        };
+        let filtered = down.slot();
+        match (&self.across, passes.across, self.layout) {
+            (Some(AcrossTaps::Bytes(taps)), Across::Colour { four, .. }, PixelLayout::Rgba) => {
+                four(taps, source, filtered);
             }
-            (Some(AcrossTaps::Bytes(taps)), Across::Colour { four, three }) => {
-                if self.source_lanes == 4 {
-                    four(taps, source, filtered)
-                } else {
-                    three(taps, source, filtered)
-                }
+            (Some(AcrossTaps::Bytes(taps)), Across::Colour { three, .. }, PixelLayout::Rgb) => {
+                three(taps, source, filtered);
             }
-            (Some(AcrossTaps::Paired(taps)), Across::Paired(paired)) => {
-                if self.lanes == 4 {
-                    (paired.across4)(taps, pairs, filtered)
-                } else {
-                    (paired.across3)(taps, pairs, filtered)
-                }
+            (Some(AcrossTaps::Paired(taps)), Across::Paired(paired), _) => {
+                (paired.across3)(taps, pairs, filtered);
             }
             // `Target::new` builds the taps in the layout of the kernel's
             // across pass, so no other pairing occurs.
-            (Some(_), _) => unreachable!("across taps built for another kernel"),
-            (None, _) => {
-                for (out, pixel) in filtered
-                    .chunks_exact_mut(self.lanes)
-                    .zip(source.chunks_exact(self.source_lanes))
-                {
-                    for (out, &byte) in out.iter_mut().zip(pixel) {
-                        *out = ((i32::from(byte) << RING_BITS) - RING_BIAS) as i16;
-                    }
-                }
-            }
+            (Some(_), ..) => unreachable!("across taps built for another kernel"),
+            (None, _, PixelLayout::Rgba) => bytes_to_ring::<4, 3>(source, filtered),
+            (None, _, PixelLayout::Rgb) => bytes_to_ring::<3, 3>(source, filtered),
         }
-        let Some(taps) = &self.down else {
-            let row = &self.ring[slot..slot + len];
-            if self.lanes == 4 {
-                let out = &mut self.out.picture()[y * len..][..len];
-                for (out, &sample) in out.iter_mut().zip(row) {
-                    *out = ring_to_byte(sample);
-                }
-                fill_alpha(out);
-            } else {
-                for (out, &sample) in self.rgb.iter_mut().zip(row) {
-                    *out = ring_to_byte(sample);
-                }
-                self.out.put(&self.passes, y, &self.rgb)?;
-            }
-            return Ok(());
-        };
-        while self.next < self.height {
-            let start = taps.starts[self.next];
-            if start + taps.len > y + 1 {
-                break;
-            }
-            self.rows.clear();
-            self.rows
-                .extend((start..start + taps.len).map(|r| (r % self.ring_rows) * len));
-            let rows = &self.rows;
-            let weights = &taps.weights[self.next * taps.len..][..taps.len];
-            if self.lanes == 4 {
-                let out = &mut self.out.picture()[self.next * len..][..len];
-                (self.passes.down)(&self.ring, rows, weights, out);
-                fill_alpha(out);
-            } else {
-                (self.passes.down)(&self.ring, rows, weights, &mut self.rgb);
-                self.out.put(&self.passes, self.next, &self.rgb)?;
-            }
-            self.next += 1;
-        }
-        Ok(())
+        down.push(passes.accumulate, |y, finished| {
+            finish_row(passes, finished, rgb);
+            out.put(passes, y, rgb)
+        })
     }
 
     /// The picture, unless its rows went to a sink.
     fn finish(self) -> Option<RgbaImage> {
-        let Output::Picture(data) = self.out else {
+        let Output::Picture { data, .. } = self.out else {
             return None;
         };
         let (width, height) = (self.width as u32, self.height as u32);
@@ -417,8 +411,8 @@ impl<'s> Target<'s> {
 ///
 /// No source row is kept after [`push`](Self::push) returns, so a decoder can
 /// hand rows over as it makes them. For each size the resize holds the weights,
-/// as many filtered rows as its filter is high, and the picture, unless that
-/// goes to a [`RowSink`].
+/// a few rows, at most as many as its filter is high, and the picture, unless
+/// that goes to a [`RowSink`].
 ///
 /// ```
 /// use image_resize_turbo::{OpaqueResize, PixelLayout, ResizeOptions};
@@ -487,18 +481,54 @@ impl<'s> OpaqueResize<'s> {
         targets: Vec<((u32, u32), &'s mut dyn RowSink)>,
         options: &ResizeOptions,
     ) -> Result<Self, ResizeError> {
+        Self::with_sinks_for(PixelLayout::Rgb, source, targets, options)
+    }
+
+    /// [`with_sinks`](Self::with_sinks) for a picture whose rows will come as
+    /// `layout`, so that a source of RGBA needs no copy of each row as RGB.
+    /// The alpha is not used, and the sinks are given RGB for either.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`new`](Self::new).
+    ///
+    /// ```
+    /// use image_resize_turbo::{OpaqueResize, PixelLayout, ResizeOptions, RowSink, SinkError};
+    ///
+    /// struct Rows(usize);
+    /// impl RowSink for Rows {
+    ///     fn push_row(&mut self, rgb: &[u8]) -> Result<(), SinkError> {
+    ///         assert_eq!(rgb, [200, 100, 50].repeat(32));
+    ///         self.0 += 1;
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// let mut rows = Rows(0);
+    /// let targets: Vec<((u32, u32), &mut dyn RowSink)> = vec![((32, 24), &mut rows)];
+    /// let options = ResizeOptions::new();
+    /// let mut resize =
+    ///     OpaqueResize::with_sinks_for(PixelLayout::Rgba, (64, 48), targets, &options)?;
+    /// for _ in 0..48 {
+    ///     resize.push(&[200, 100, 50, 255].repeat(64))?;
+    /// }
+    /// resize.finish()?;
+    /// assert_eq!(rows.0, 24);
+    /// # Ok::<(), image_resize_turbo::ResizeError>(())
+    /// ```
+    pub fn with_sinks_for(
+        layout: PixelLayout,
+        source: (u32, u32),
+        targets: Vec<((u32, u32), &'s mut dyn RowSink)>,
+        options: &ResizeOptions,
+    ) -> Result<Self, ResizeError> {
         let sizes = targets.iter().map(|&(size, _)| size);
         memory::check(Kind::OpaqueRows, source, sizes, options)?;
         let targets = targets
             .into_iter()
             .map(|(size, sink)| (size, Some(sink)))
             .collect();
-        Ok(Self::with_targets(
-            PixelLayout::Rgb,
-            source,
-            targets,
-            options,
-        ))
+        Ok(Self::with_targets(layout, source, targets, options))
     }
 
     /// The resize to sizes that [`memory::check`] has passed.
@@ -511,7 +541,7 @@ impl<'s> OpaqueResize<'s> {
         let passes = options.kernel().passes();
         let targets: Vec<Target<'s>> = targets
             .into_iter()
-            .map(|(size, sink)| Target::new(passes, layout, source, size, sink))
+            .map(|(size, sink)| Target::new(&passes, layout, source, size, sink))
             .collect();
         let pixels = targets
             .iter()
@@ -564,7 +594,7 @@ impl<'s> OpaqueResize<'s> {
             }
         }
         for target in &mut self.targets {
-            if let Err(error) = target.push(self.pushed as usize, row, &self.pairs) {
+            if let Err(error) = target.push(&self.passes, self.pushed as usize, row, &self.pairs) {
                 self.stopped = true;
                 return Err(error);
             }
@@ -630,14 +660,6 @@ pub(crate) mod single {
     ) -> Vec<i16> {
         let mut out = vec![0i16; to as usize * L];
         match kernel.passes().across {
-            Across::Bytes { four, three } => {
-                let taps = fixed_taps(from, to, true);
-                if L == 4 {
-                    four(&taps, source, &mut out);
-                } else {
-                    three(&taps, source, &mut out);
-                }
-            }
             Across::Paired(paired) => {
                 let taps = paired_taps(from, to);
                 let mut row = vec![0i16; taps.pixels * 4];
@@ -650,11 +672,11 @@ pub(crate) mod single {
                 }
             }
             Across::Colour { four, three } => {
-                let taps = fixed_taps(from, to, true);
-                let mut sums = vec![0i16; to as usize * 3];
+                let taps = shared_taps(from, to, Layout::Fours);
                 if L == 4 {
+                    let mut sums = vec![0i16; to as usize * 3];
                     four(&taps, source, &mut sums);
-                    out = across::<4>(Kernel::Portable, from, to, source);
+                    across_scalar::<4>(&taps, source, &mut out);
                     for (out, sums) in out
                         .as_chunks_mut::<4>()
                         .0
@@ -664,11 +686,17 @@ pub(crate) mod single {
                         out[..3].copy_from_slice(sums);
                     }
                 } else {
-                    three(&taps, source, &mut sums);
-                    out = sums;
+                    three(&taps, source, &mut out);
                 }
             }
         }
+        out
+    }
+
+    /// One row of single samples from `from` to `to`, by `kernel`.
+    pub(crate) fn plane(kernel: Kernel, from: u32, to: u32, source: &[u8]) -> Vec<i16> {
+        let mut out = vec![0i16; to as usize];
+        (kernel.passes().plane)(&shared_taps(from, to, Layout::Fours), source, &mut out);
         out
     }
 

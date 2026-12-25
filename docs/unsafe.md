@@ -10,11 +10,13 @@ There is no `unsafe impl` in `src/`.
 
 | Where | Blocks | Functions |
 | --- | --: | --: |
-| x86-64 kernels for opaque pictures (`opaque/x86.rs`) | 64 | 38 |
+| x86-64 kernels for opaque pictures (`opaque/x86.rs`) | 71 | 40 |
 | x86-64 kernels for alpha (`alpha/x86.rs`) | 19 | 11 |
-| AArch64 kernels for opaque pictures (`opaque/neon.rs`) | 11 | 4 |
-| AArch64 kernels for alpha (`alpha/neon.rs`) | 9 | 5 |
-| **All of `src/`** | **103** | **58** |
+| AArch64 kernels for opaque pictures (`opaque/neon.rs`) | 13 | 5 |
+| AArch64 kernels for alpha (`alpha/neon.rs`) | 10 | 6 |
+| x86-64 kernels that add rows to sums (`down/x86.rs`) | 5 | 3 |
+| AArch64 kernels that add rows to sums (`down/neon.rs`) | 2 | 1 |
+| **All of `src/`** | **120** | **66** |
 
 `examples/resize_harness/counting.rs` has 4 blocks, 4 functions and one
 `unsafe impl`. It is not in the published crate.
@@ -35,7 +37,7 @@ writes through a pointer.
 - AddressSanitizer sees every load and store.
 
 **Calls to a kernel.** Each table of passes, such as `SSE2` or `PASSES` in the
-four files, holds closures that call a function compiled for a CPU feature.
+files of `opaque` and `alpha`, holds closures that call a function compiled for a CPU feature.
 `Kernel::passes` in `opaque.rs` and `Kernel::alpha_passes` in `alpha.rs` give a
 table out only when the CPU has the features, and the portable passes otherwise.
 SSE2 and NEON are part of every CPU of their architectures.

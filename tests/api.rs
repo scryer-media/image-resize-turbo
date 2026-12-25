@@ -351,6 +351,65 @@ impl RowSink for Nothing {
     }
 }
 
+struct Collected(Vec<u8>);
+
+impl RowSink for Collected {
+    fn push_row(&mut self, rgb: &[u8]) -> Result<(), SinkError> {
+        self.0.extend(rgb);
+        Ok(())
+    }
+}
+
+/// Sinks are given the colours of the pictures, for rows of either layout and
+/// for a size that is the source's own, whatever the alpha of RGBA.
+#[test]
+fn sinks_take_rows_of_either_layout() {
+    let source = (40, 30);
+    let rgb: Vec<u8> = (0..40 * 30 * 3u32).map(|i| (i * i / 7) as u8).collect();
+    let rgba: Vec<u8> = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|&[r, g, b]| [r, g, b, r])
+        .collect();
+    let sizes = [(20, 15), (40, 30), (3, 2), (40, 7), (9, 30), (50, 60)];
+    let options = ResizeOptions::new();
+    for kernel in Kernel::available() {
+        let options = options.clone().with_kernel(kernel);
+        let mut pictures = OpaqueResize::new(PixelLayout::Rgb, source, &sizes, &options).unwrap();
+        for row in rgb.chunks_exact(40 * 3) {
+            pictures.push(row).unwrap();
+        }
+        let pictures = pictures.finish().unwrap();
+        for (layout, bytes, row) in [
+            (PixelLayout::Rgb, &rgb, 40 * 3),
+            (PixelLayout::Rgba, &rgba, 40 * 4),
+        ] {
+            let mut sinks = sizes.map(|_| Collected(Vec::new()));
+            let targets = sizes
+                .into_iter()
+                .zip(sinks.iter_mut().map(|sink| sink as &mut dyn RowSink))
+                .collect();
+            let mut resize =
+                OpaqueResize::with_sinks_for(layout, source, targets, &options).unwrap();
+            for row in bytes.chunks_exact(row) {
+                resize.push(row).unwrap();
+            }
+            assert!(resize.finish().unwrap().is_empty());
+            for ((sink, picture), size) in sinks.iter().zip(&pictures).zip(sizes) {
+                let colours: Vec<u8> = picture
+                    .as_bytes()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|&[r, g, b, _]| [r, g, b])
+                    .collect();
+                assert_eq!(sink.0, colours, "{layout:?} to {size:?}");
+            }
+        }
+    }
+}
+
 /// Takes some rows and refuses the next.
 struct Full {
     left: usize,

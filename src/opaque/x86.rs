@@ -31,7 +31,7 @@ use super::{
     Across, FixedTaps, Paired, PairedTaps, Passes, RING_BIAS, across_scalar, down_one,
     pair_row_scalar, rgb_to_rgba_scalar,
 };
-use crate::taps::weight_pair as pair;
+use crate::{down::x86 as accumulate, taps::weight_pair as pair};
 
 // SAFETY (every wrapper below): `Kernel::passes` hands these out only
 // after detecting the features, and each body checks its slice bounds
@@ -44,6 +44,8 @@ pub(super) const SSE2: Passes = Passes {
         across3: |taps, pairs, out| unsafe { entry::sse2_across::<3>(taps, pairs, out) },
     }),
     down: |ring, rows, weights, out| unsafe { entry::sse2_down(ring, rows, weights, out) },
+    accumulate: accumulate::SSE2,
+    plane: |taps, source, out| unsafe { entry::sse2_plane(taps, source, out) },
     widen: |rgb, rgba| unsafe { entry::sse2_widen(rgb, rgba) },
 };
 
@@ -55,6 +57,8 @@ pub(super) const SSSE3: Passes = Passes {
         across3: |taps, pairs, out| unsafe { entry::sse2_across::<3>(taps, pairs, out) },
     }),
     down: |ring, rows, weights, out| unsafe { entry::sse2_down(ring, rows, weights, out) },
+    accumulate: accumulate::SSE2,
+    plane: |taps, source, out| unsafe { entry::sse2_plane(taps, source, out) },
     widen: |rgb, rgba| unsafe { entry::ssse3_widen(rgb, rgba) },
 };
 
@@ -64,6 +68,8 @@ pub(super) const AVX2: Passes = Passes {
         three: |taps, source, out| unsafe { entry::avx2_across_rgb(taps, source, out) },
     },
     down: |ring, rows, weights, out| unsafe { entry::avx2_down(ring, rows, weights, out) },
+    accumulate: accumulate::AVX2,
+    plane: |taps, source, out| unsafe { entry::sse2_plane(taps, source, out) },
     widen: |rgb, rgba| unsafe { entry::ssse3_widen(rgb, rgba) },
 };
 
@@ -73,6 +79,8 @@ pub(super) const AVX_VNNI: Passes = Passes {
         three: |taps, source, out| unsafe { entry::avx_vnni_across_rgb(taps, source, out) },
     },
     down: |ring, rows, weights, out| unsafe { entry::avx_vnni_down(ring, rows, weights, out) },
+    accumulate: accumulate::AVX2,
+    plane: |taps, source, out| unsafe { entry::sse2_plane(taps, source, out) },
     widen: |rgb, rgba| unsafe { entry::ssse3_widen(rgb, rgba) },
 };
 
@@ -84,6 +92,8 @@ pub(super) const AVX512: Passes = Passes {
         across3: |taps, pairs, out| unsafe { entry::avx512_across::<3>(taps, pairs, out) },
     }),
     down: |ring, rows, weights, out| unsafe { entry::avx512_down(ring, rows, weights, out) },
+    accumulate: accumulate::AVX2,
+    plane: |taps, source, out| unsafe { entry::sse2_plane(taps, source, out) },
     widen: |rgb, rgba| unsafe { entry::ssse3_widen(rgb, rgba) },
 };
 
@@ -159,6 +169,15 @@ mod entry {
     ) {
         // SAFETY: SSE2 is baseline on x86-64.
         unsafe { sse::across::<O, Madd>(taps, pairs, out) }
+    }
+
+    /// # Safety
+    ///
+    /// None beyond x86-64.
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn sse2_plane(taps: &FixedTaps, source: &[u8], out: &mut [i16]) {
+        // SAFETY: SSE2 is baseline on x86-64.
+        unsafe { sse::across_plane(taps, source, out) }
     }
 
     /// # Safety
@@ -318,17 +337,27 @@ fn rgb_pair_mask(at: usize) -> [i8; 16] {
     mask
 }
 
-/// Checks a paired across's slices: every window lies inside `pairs` and
-/// `out` holds `O` samples per output.
+/// Checks the shape a paired across relies on: whole steps, and `O` samples of
+/// `out` per output, whose number it gives. Each window is checked as it is
+/// taken, by [`paired_window`].
 #[inline(always)]
-fn check_across<const O: usize>(taps: &PairedTaps, pairs: &[i16], out: &[i16]) {
-    assert!(taps.len.is_multiple_of(4) && taps.weights.len() == taps.starts.len() * taps.len / 2);
-    assert!(
-        taps.starts
-            .iter()
-            .all(|&s| s % 2 == 0 && (s + taps.len) * 4 <= pairs.len())
-    );
-    assert!(out.len() >= taps.starts.len() * O);
+fn check_across<const O: usize>(taps: &PairedTaps, out: &[i16]) -> usize {
+    let count = taps.outputs();
+    assert!(taps.len.is_multiple_of(4));
+    assert!(out.len() >= count * O);
+    count
+}
+
+/// The pairs of the `len` pixels from `start` on, and their pairs of weights, as
+/// pointers to as many of both.
+#[inline(always)]
+fn paired_window(
+    pairs: &[i16],
+    len: usize,
+    (start, weights): (usize, &[i32]),
+) -> (*const i16, *const i32) {
+    assert!(start.is_multiple_of(2) && weights.len() * 2 == len);
+    (pairs[start * 4..][..len * 4].as_ptr(), weights.as_ptr())
 }
 
 /// 128-bit bodies. Every function is always inlined into an entry point
@@ -431,15 +460,13 @@ mod sse {
         pairs: &[i16],
         out: &mut [i16],
     ) {
-        check_across::<O>(taps, pairs, out);
-        let (count, len) = (taps.starts.len(), taps.len);
-        let (p, w) = (pairs.as_ptr(), taps.weights.as_ptr());
-        // SAFETY: every window's pairs lie inside `pairs` and its weights
-        // inside `weights`, by the check above; the caller has the
+        let (count, len) = (check_across::<O>(taps, out), taps.len);
+        // SAFETY: `paired_window` checks that a window's pairs lie inside
+        // `pairs` and that it has their weights; the caller has the
         // features.
         unsafe {
-            for (i, &start) in taps.starts.iter().enumerate() {
-                let (p, w) = (p.add(start * 4), w.add(i * len / 2));
+            for (i, window) in taps.windows().enumerate() {
+                let (p, w) = paired_window(pairs, len, window);
                 let (mut a, mut b) = (_mm_set1_epi32(-(RING_BIAS << 7)), _mm_setzero_si128());
                 let mut t = 0;
                 while t < len {
@@ -458,6 +485,48 @@ mod sse {
                 }
                 store::<O>(out, i, count, _mm_add_epi32(a, b));
             }
+        }
+    }
+
+    /// Across a row of single samples, eight taps per step and the four that
+    /// can be left, against as many weights at once.
+    ///
+    /// # Safety
+    ///
+    /// None beyond x86-64.
+    #[inline(always)]
+    pub(super) unsafe fn across_plane(taps: &FixedTaps, source: &[u8], out: &mut [i16]) {
+        let len = taps.len;
+        if !len.is_multiple_of(4) {
+            // Only when the source is narrower than one step.
+            across_scalar::<1>(taps, source, out);
+            return;
+        }
+        for (out, (start, weights)) in out.iter_mut().zip(taps.windows()) {
+            let samples = &source[start..][..len];
+            // SAFETY: `samples` and `weights` hold `len` each, a multiple of
+            // four. Each eight-tap step loads eight of both, and the last one
+            // four weights. SSE2 is baseline on x86-64.
+            let sum = unsafe {
+                let zero = _mm_setzero_si128();
+                let mut acc = zero;
+                let mut t = 0;
+                while t + 8 <= len {
+                    let v = _mm_loadl_epi64(samples.as_ptr().add(t).cast());
+                    let w = _mm_loadu_si128(weights.as_ptr().add(t).cast());
+                    acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpacklo_epi8(v, zero), w));
+                    t += 8;
+                }
+                if t < len {
+                    let four = [samples[t], samples[t + 1], samples[t + 2], samples[t + 3]];
+                    let v = _mm_cvtsi32_si128(i32::from_le_bytes(four));
+                    let w = _mm_loadl_epi64(weights.as_ptr().add(t).cast());
+                    acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpacklo_epi8(v, zero), w));
+                }
+                let acc = _mm_add_epi32(acc, _mm_unpackhi_epi64(acc, acc));
+                _mm_cvtsi128_si32(_mm_add_epi32(acc, _mm_shuffle_epi32::<0x55>(acc)))
+            };
+            *out = super::super::narrow_ring(sum);
         }
     }
 
@@ -697,7 +766,7 @@ mod avx2 {
     /// The host has AVX2 and `D`'s features.
     #[inline(always)]
     pub(super) unsafe fn across<D: Dot>(taps: &FixedTaps, source: &[u8], out: &mut [i16]) {
-        let count = taps.starts.len();
+        let count = taps.outputs();
         assert!(out.len() >= count * 3);
         let len = taps.len;
         // SAFETY (whole body): the caller has AVX2 and `D`'s features.
@@ -711,12 +780,7 @@ mod avx2 {
             // and 3 (taps 4-7).
             let low_pairs = _mm256_setr_epi32(0, 0, 0, 0, 2, 2, 2, 2);
             let high_pairs = _mm256_setr_epi32(1, 1, 1, 1, 3, 3, 3, 3);
-            for (i, (&start, weights)) in taps
-                .starts
-                .iter()
-                .zip(taps.weights.chunks_exact(len))
-                .enumerate()
-            {
+            for (i, (start, weights)) in taps.windows().enumerate() {
                 let pixels = &source[start * 4..][..len * 4];
                 let p = pixels.as_ptr();
                 // Two sums, so that a fused multiply-add's latency does not
@@ -766,7 +830,7 @@ mod avx2 {
     /// The host has AVX2 and `D`'s features.
     #[inline(always)]
     pub(super) unsafe fn across_rgb<D: Dot>(taps: &FixedTaps, source: &[u8], out: &mut [i16]) {
-        let count = taps.starts.len();
+        let count = taps.outputs();
         assert!(out.len() >= count * 3);
         let len = taps.len;
         if !len.is_multiple_of(4) {
@@ -788,12 +852,7 @@ mod avx2 {
             );
             let low_pairs = _mm256_setr_epi32(0, 0, 0, 0, 2, 2, 2, 2);
             let high_pairs = _mm256_setr_epi32(1, 1, 1, 1, 3, 3, 3, 3);
-            for (i, (&start, weights)) in taps
-                .starts
-                .iter()
-                .zip(taps.weights.chunks_exact(len))
-                .enumerate()
-            {
+            for (i, (start, weights)) in taps.windows().enumerate() {
                 let pixels = &source[start * 3..][..len * 3];
                 let p = pixels.as_ptr();
                 let (mut wide_lo, mut wide_hi) = (_mm256_setzero_si256(), _mm256_setzero_si256());
@@ -1013,11 +1072,9 @@ mod avx512 {
     /// The host has AVX-512F, BW and VL.
     #[inline(always)]
     pub(super) unsafe fn across<const O: usize>(taps: &PairedTaps, pairs: &[i16], out: &mut [i16]) {
-        check_across::<O>(taps, pairs, out);
-        let (count, len) = (taps.starts.len(), taps.len);
-        let (p, w) = (pairs.as_ptr(), taps.weights.as_ptr());
-        // SAFETY: every window's pairs lie inside `pairs` and its weights
-        // inside `weights`, by the check above, and masked loads read
+        let (count, len) = (check_across::<O>(taps, out), taps.len);
+        // SAFETY: `paired_window` checks that a window's pairs lie inside
+        // `pairs` and that it has their weights, and masked loads read
         // nothing past their mask; the caller has the features.
         unsafe {
             let bias = _mm512_set1_epi32(-(RING_BIAS << 7) + 64);
@@ -1027,10 +1084,15 @@ mod avx512 {
             // Pair `k` of a 128-bit weight load to the four channels of lane
             // `k`'s pair.
             let spread = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
-            let mut i = 0;
-            while i + 4 <= count {
-                let q = [0, 1, 2, 3].map(|k| p.add(taps.starts[i + k] * 4));
-                let v = [0, 1, 2, 3].map(|k| w.add((i + k) * len / 2));
+            // The windows of up to four outputs, by output modulo four.
+            let mut four = [(std::ptr::null(), std::ptr::null()); 4];
+            for (last, window) in taps.windows().enumerate() {
+                four[last % 4] = paired_window(pairs, len, window);
+                if last % 4 != 3 {
+                    continue;
+                }
+                let i = last - 3;
+                let (q, v) = (four.map(|(q, _)| q), four.map(|(_, v)| v));
                 let mut s = [zero; 4];
                 let mut t = 0;
                 while t + 8 <= len {
@@ -1081,11 +1143,10 @@ mod avx512 {
                 } else {
                     _mm256_mask_storeu_epi16(o, 0x0fff, _mm256_permutexvar_epi16(rgb, samples));
                 }
-                i += 4;
             }
             let bias = _mm_set1_epi32(-(RING_BIAS << 7));
-            while i < count {
-                let (pa, wa) = (p.add(taps.starts[i] * 4), w.add(i * len / 2));
+            for i in count - count % 4..count {
+                let (pa, wa) = four[i % 4];
                 let first = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1);
                 let mut a = _mm256_setzero_si256();
                 let mut t = 0;
@@ -1101,7 +1162,6 @@ mod avx512 {
                 let sums =
                     _mm_add_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256::<1>(a));
                 sse::store::<O>(out, i, count, _mm_add_epi32(bias, sums));
-                i += 1;
             }
         }
     }
