@@ -13,6 +13,8 @@ pub(super) const PASSES: Passes = Passes {
         three: |taps, source, out| unsafe { across_colour::<3>(taps, source, out) },
     },
     down: |ring, rows, weights, out| unsafe { down(ring, rows, weights, out) },
+    accumulate: crate::down::neon::ACCUMULATE,
+    plane: |taps, source, out| unsafe { across_plane(taps, source, out) },
     widen: |rgb, rgba| unsafe { rgb_to_rgba(rgb, rgba) },
 };
 
@@ -48,13 +50,13 @@ unsafe fn store_three(out: *mut i16, count: usize, i: usize, sums: int16x4_t) {
 /// # Safety
 ///
 /// Every tap must lie inside `source`, and `out` must hold
-/// `taps.starts.len()` pixels of three samples.
+/// `taps.outputs()` pixels of three samples.
 pub(super) unsafe fn across_colour<const B: usize>(
     taps: &FixedTaps,
     source: &[u8],
     out: &mut [i16],
 ) {
-    let count = taps.starts.len();
+    let count = taps.outputs();
     assert!(out.len() >= count * 3);
     let len = taps.len;
     let base = out.as_mut_ptr();
@@ -72,12 +74,7 @@ pub(super) unsafe fn across_colour<const B: usize>(
         // SAFETY: each table is 16 bytes.
         let (low, high) = unsafe { (vld1q_u8(LOW.as_ptr()), vld1q_u8(HIGH.as_ptr())) };
         let end = source.len();
-        for (i, (&start, weights)) in taps
-            .starts
-            .iter()
-            .zip(taps.weights.chunks_exact(len))
-            .enumerate()
-        {
+        for (i, (start, weights)) in taps.windows().enumerate() {
             let pixels = &source[start * B..][..len * B];
             let (p, w) = (pixels.as_ptr(), weights.as_ptr());
             // SAFETY: `pixels` holds `len` pixels and `weights` `len`
@@ -153,12 +150,7 @@ pub(super) unsafe fn across_colour<const B: usize>(
         super::across_scalar::<3>(taps, source, out);
         return;
     }
-    for (i, (&start, weights)) in taps
-        .starts
-        .iter()
-        .zip(taps.weights.chunks_exact(len))
-        .enumerate()
-    {
+    for (i, (start, weights)) in taps.windows().enumerate() {
         let pixels = &source[start * 4..][..len * 4];
         let p = pixels.as_ptr();
         // SAFETY: every load is inside `pixels`.
@@ -180,6 +172,53 @@ pub(super) unsafe fn across_colour<const B: usize>(
             vqrshrn_n_s32::<7>(vaddq_s32(a, b))
         };
         store(i, sums);
+    }
+}
+
+/// Across a row of single samples, eight taps per step and the four that can be
+/// left, against as many weights at once.
+///
+/// # Safety
+///
+/// None beyond NEON: every window is checked to lie inside `source`.
+unsafe fn across_plane(taps: &FixedTaps, source: &[u8], out: &mut [i16]) {
+    let len = taps.len;
+    if !len.is_multiple_of(4) {
+        // Only when the source is narrower than one step.
+        super::across_scalar::<1>(taps, source, out);
+        return;
+    }
+    assert!(out.len() >= taps.outputs());
+    let o = out.as_mut_ptr();
+    for (i, (start, weights)) in taps.windows().enumerate() {
+        let samples = &source[start..][..len];
+        let (p, w) = (samples.as_ptr(), weights.as_ptr());
+        // SAFETY: `samples` and `weights` hold `len` each, a multiple of four.
+        // Each eight-tap step loads eight of both, and the last one four of
+        // both, the samples by a read of four bytes that needs no alignment.
+        // Output `i` is below `taps.outputs()`, which `out` holds.
+        unsafe {
+            let (mut a, mut b) = (vdupq_n_s32(0), vdupq_n_s32(0));
+            let mut t = 0;
+            while t + 8 <= len {
+                let v = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p.add(t))));
+                let k = vld1q_s16(w.add(t));
+                a = vmlal_s16(a, vget_low_s16(v), vget_low_s16(k));
+                b = vmlal_high_s16(b, v, k);
+                t += 8;
+            }
+            if t < len {
+                let four = p.add(t).cast::<u32>().read_unaligned();
+                let v = vreinterpretq_s16_u16(vmovl_u8(vcreate_u8(u64::from(four))));
+                a = vmlal_s16(a, vget_low_s16(v), vld1_s16(w.add(t)));
+            }
+            // The four parts of the sum together, in every lane.
+            let sum = vaddq_s32(a, b);
+            let sum = vpaddq_s32(sum, sum);
+            let sum = vpaddq_s32(sum, sum);
+            let sum = vsubq_s32(sum, vdupq_n_s32(super::RING_BIAS << 7));
+            vst1_lane_s16::<0>(o.add(i), vqrshrn_n_s32::<7>(sum));
+        }
     }
 }
 

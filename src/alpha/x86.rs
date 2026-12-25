@@ -13,7 +13,7 @@ use super::{
     AlphaPasses, DOWN_BIAS, FINE_BITS, FULL, FixedTaps, WEIGHT_BITS, down_from, premultiply_scalar,
     unpremultiply_scalar,
 };
-use crate::taps::weight_pair as pair;
+use crate::{down::x86 as accumulate, taps::weight_pair as pair};
 
 // SAFETY (every wrapper below): `Kernel::alpha_passes` hands the AVX2 ones
 // out only after detecting AVX2, SSE2 is part of every x86-64 target, and
@@ -22,6 +22,7 @@ pub(super) const SSE2: AlphaPasses = AlphaPasses {
     premultiply: |rgba, out| unsafe { sse::premultiply(rgba, out) },
     across: |taps, whole, lanes, out| unsafe { sse::across(taps, whole, lanes, out) },
     down: |ring, rows, weights, whole, out| unsafe { sse::down(ring, rows, weights, whole, out) },
+    accumulate: accumulate::SSE2,
     unpremultiply: |sums, out| unsafe { sse::unpremultiply(sums, out) },
 };
 
@@ -29,17 +30,24 @@ pub(super) const AVX2: AlphaPasses = AlphaPasses {
     premultiply: |rgba, out| unsafe { sse::premultiply(rgba, out) },
     across: |taps, whole, lanes, out| unsafe { avx2::across(taps, whole, lanes, out) },
     down: |ring, rows, weights, whole, out| unsafe { avx2::down(ring, rows, weights, whole, out) },
+    accumulate: accumulate::AVX2,
     unpremultiply: |sums, out| unsafe { sse::unpremultiply(sums, out) },
 };
 
-/// The window checks every across body relies on.
-fn check_across(taps: &FixedTaps, whole: &[u16], lanes: &[i16], out: &[i16]) {
-    let (count, len) = (taps.starts.len(), taps.len);
-    assert!(taps.weights.len() >= count * len);
-    assert!(whole.is_empty() || whole.len() >= count);
-    assert!(out.len() >= count * 8);
-    assert!(taps.starts.iter().all(|&s| (s + len) * 4 <= lanes.len()));
-    assert!(whole.iter().all(|&k| usize::from(k) < len));
+/// The lanes of the window from `start` on, and those of its whole tap when the
+/// window in `place` has one, both checked to lie inside `lanes`, as pointers.
+#[inline(always)]
+fn window_lanes(
+    lanes: &[i16],
+    len: usize,
+    whole: &[u16],
+    (place, start): (usize, usize),
+) -> (*const i16, Option<*const i16>) {
+    let window = &lanes[start * 4..][..len * 4];
+    let whole = whole
+        .get(place)
+        .map(|&k| window[usize::from(k) * 4..][..4].as_ptr());
+    (window.as_ptr(), whole)
 }
 
 /// The row checks every down body relies on.
@@ -178,18 +186,19 @@ mod sse {
         lanes: &[i16],
         out: &mut [i16],
     ) {
-        check_across(taps, whole_taps, lanes, out);
+        assert!(out.len() >= taps.outputs() * 8);
         let len = taps.len;
-        // SAFETY: every window's lanes lie inside `lanes` and its weights
-        // inside `weights`, by the check above.
+        // SAFETY: `window_lanes` checks that every window and whole tap lie
+        // inside `lanes`, each window has `len` weights, and `out` holds every
+        // output's halves by the check above.
         unsafe {
-            for (i, &start) in taps.starts.iter().enumerate() {
-                let window = lanes.as_ptr().add(start * 4);
-                let acc = match whole_taps.get(i) {
-                    Some(&k) => whole(_mm_loadl_epi64(window.add(usize::from(k) * 4).cast())),
+            for (i, (place, start, weights)) in taps.placed_windows().enumerate() {
+                let (window, tap) = window_lanes(lanes, len, whole_taps, (place, start));
+                let acc = match tap {
+                    Some(tap) => whole(_mm_loadl_epi64(tap.cast())),
                     None => _mm_setzero_si128(),
                 };
-                let sums = taps_from(window, taps.weights.as_ptr().add(i * len), 0, len, acc);
+                let sums = taps_from(window, weights.as_ptr(), 0, len, acc);
                 store_ring(out, i, sums);
             }
         }
@@ -360,17 +369,18 @@ mod avx2 {
         lanes: &[i16],
         out: &mut [i16],
     ) {
-        check_across(taps, whole_taps, lanes, out);
+        assert!(out.len() >= taps.outputs() * 8);
         let len = taps.len;
-        // SAFETY: every window's lanes lie inside `lanes` and its weights
-        // inside `weights`, by the check above; the host has AVX2.
+        // SAFETY: `window_lanes` checks that every window and whole tap lie
+        // inside `lanes`, each window has `len` weights, and `out` holds every
+        // output's halves by the check above; the host has AVX2.
         unsafe {
             // Weight pair 0 to the low lane's four channels, pair 1 to the
             // high lane's.
             let spread = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1);
-            for (i, &start) in taps.starts.iter().enumerate() {
-                let window = lanes.as_ptr().add(start * 4);
-                let weights = taps.weights.as_ptr().add(i * len);
+            for (i, (place, start, weights)) in taps.placed_windows().enumerate() {
+                let (window, tap) = window_lanes(lanes, len, whole_taps, (place, start));
+                let weights = weights.as_ptr();
                 let mut a = _mm256_setzero_si256();
                 let mut b = _mm256_setzero_si256();
                 let step = |t: usize, acc: __m256i| {
@@ -397,11 +407,8 @@ mod avx2 {
                     _mm256_castsi256_si128(ab),
                     _mm256_extracti128_si256::<1>(ab),
                 );
-                let acc = match whole_taps.get(i) {
-                    Some(&k) => _mm_add_epi32(
-                        acc,
-                        sse::whole(_mm_loadl_epi64(window.add(usize::from(k) * 4).cast())),
-                    ),
+                let acc = match tap {
+                    Some(tap) => _mm_add_epi32(acc, sse::whole(_mm_loadl_epi64(tap.cast()))),
                     None => acc,
                 };
                 sse::store_ring(out, i, sse::taps_from(window, weights, t, len, acc));

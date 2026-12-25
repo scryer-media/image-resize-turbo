@@ -50,8 +50,8 @@ fn halve(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, ResizeError> {
 a larger one. `resize` and `resize_many` look at the alpha to see which of the two
 resizes a picture needs. The results are RGBA, with nothing between the rows.
 
-A decoder can push its rows as it makes them. No source row is kept, only as many
-filtered rows as the filter is high:
+A decoder can push its rows as it makes them. No source row is kept, only a few
+filtered rows, or sums of them, whatever the height of the filter:
 
 ```rust
 use image_resize_turbo::{OpaqueResize, PixelLayout, ResizeError, ResizeOptions, RgbaImage};
@@ -71,7 +71,8 @@ fn thumbnails<'a>(
 ```
 
 With `OpaqueResize::with_sinks` the finished rows go to a `RowSink` as RGB, for
-example an encoder, and the result is not held either:
+example an encoder, and the result is not held either. `with_sinks_for` is the same
+for a source whose rows come as RGBA:
 
 ```rust
 use image_resize_turbo::{OpaqueResize, ResizeError, ResizeOptions, RowSink, SinkError};
