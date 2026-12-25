@@ -25,8 +25,10 @@
 
 use crate::{
     Kernel, ResizeError, ResizeOptions, RgbaImage,
+    down::{Accumulate, Down, Finished, accumulate_scalar},
     memory::{self, Kind},
-    taps::{FixedTaps, fixed_taps_at},
+    opaque::picture_row,
+    taps::{FixedTaps, Layout, TooLarge, shared_taps_at},
 };
 
 /// Fractional bits of a weight: one is `-(1 << WEIGHT_BITS)`, negated.
@@ -48,23 +50,24 @@ const FULL: i32 = 65025 << DOWN_BITS;
 /// Lanczos3 taps for this resize: 15-bit weights, negated.
 pub(super) struct AlphaTaps {
     pub(super) taps: FixedTaps,
-    /// Empty, or per output the place in its window of the tap whose weight
+    /// Empty, or per window of the table the place of the tap whose weight
     /// is stored less one, when a weight above one would not fit an `i16`.
     pub(super) whole: Vec<u16>,
 }
 
-pub(super) fn alpha_taps(from: u32, to: u32, pad: bool) -> AlphaTaps {
-    if let Some(taps) = fixed_taps_at(from, to, pad, WEIGHT_BITS, true, None) {
+pub(super) fn alpha_taps(from: u32, to: u32) -> AlphaTaps {
+    let taps = |whole| shared_taps_at(from, to, Layout::Fours, WEIGHT_BITS, true, whole);
+    if let Ok(taps) = taps(None) {
         return AlphaTaps {
             taps,
             whole: Vec::new(),
         };
     }
-    let mut whole = Vec::with_capacity(to as usize);
-    let taps = fixed_taps_at(from, to, pad, WEIGHT_BITS, true, Some(&mut whole))
+    let mut whole = Vec::new();
+    let taps = taps(Some(&mut whole))
         // Only a window of a few samples has a weight above one, and its
         // largest is about 1.28, within `MAX_REDUCTION`.
-        .expect("weights less one fit an i16");
+        .unwrap_or_else(|TooLarge| unreachable!("weights less one fit an i16"));
     AlphaTaps { taps, whole }
 }
 
@@ -89,6 +92,8 @@ pub(super) struct AlphaPasses {
     /// row holds the coarse halves of the row's width, then the fine ones.
     #[allow(clippy::type_complexity)]
     pub(super) down: fn(&[i16], &[usize], &[i16], Option<usize>, &mut [i32]),
+    /// Ring rows, both halves alike, added to a row of sums.
+    pub(super) accumulate: Accumulate,
     /// Down sums to straight RGBA bytes.
     pub(super) unpremultiply: fn(&[i32], &mut [u8]),
 }
@@ -97,6 +102,7 @@ pub(super) const SCALAR: AlphaPasses = AlphaPasses {
     premultiply: premultiply_scalar,
     across: across_scalar,
     down: down_scalar,
+    accumulate: accumulate_scalar,
     unpremultiply: unpremultiply_scalar,
 };
 
@@ -138,17 +144,14 @@ pub(super) fn premultiply_scalar(rgba: &[u8], out: &mut [i16]) {
 
 pub(super) fn across_scalar(taps: &FixedTaps, whole: &[u16], lanes: &[i16], out: &mut [i16]) {
     let (coarse, fine) = out.split_at_mut(out.len() / 2);
-    for (i, (((&start, weights), coarse), fine)) in taps
-        .starts
-        .iter()
-        .zip(taps.weights.chunks_exact(taps.len))
+    for (((place, start, weights), coarse), fine) in taps
+        .placed_windows()
         .zip(coarse.as_chunks_mut::<4>().0)
         .zip(fine.as_chunks_mut::<4>().0)
-        .enumerate()
     {
         let window = &lanes[start * 4..][..taps.len * 4];
         let mut sum = [0i32; 4];
-        if let Some(&k) = whole.get(i) {
+        if let Some(&k) = whole.get(place) {
             for c in 0..4 {
                 sum[c] = whole_tap(window[usize::from(k) * 4 + c]);
             }
@@ -254,80 +257,78 @@ fn ring_to_sum(coarse: i16, fine: i16) -> i32 {
     )
 }
 
-struct Target {
-    passes: AlphaPasses,
+pub(crate) struct Target {
     width: usize,
     height: usize,
+    /// None when the width stays.
     across: Option<AlphaTaps>,
-    down: Option<AlphaTaps>,
-    /// Rows filtered across, `width * 4` coarse then as many fine samples
-    /// each, by source row modulo `ring_rows`.
-    ring: Vec<i16>,
-    ring_rows: usize,
-    /// Each ring row's offset for the output row being made, reused.
-    rows: Vec<usize>,
-    next: usize,
+    /// Rows of `width * 4` coarse then as many fine samples.
+    down: Down,
     /// One output row of down sums before un-premultiplying.
     sums: Vec<i32>,
+    /// The picture, made when its first row is.
     out: Vec<u8>,
 }
 
 impl Target {
-    fn new(passes: AlphaPasses, source: (u32, u32), (width, height): (u32, u32)) -> Self {
-        let across = (width != source.0).then(|| alpha_taps(source.0, width, true));
-        let down = (height != source.1).then(|| alpha_taps(source.1, height, false));
-        let ring_rows = down.as_ref().map_or(1, |down| down.taps.len);
+    fn new(source: (u32, u32), (width, height): (u32, u32)) -> Self {
+        let across = (width != source.0).then(|| alpha_taps(source.0, width));
+        let rows = (source.1, height);
         let (width, height) = (width as usize, height as usize);
+        let down = Down::new(rows, width * 8, WEIGHT_BITS, true);
         Self {
-            passes,
             width,
             height,
             across,
+            // Rows that are kept as sums are finished where they are.
+            sums: vec![0; if down.keeps_sums() { 0 } else { width * 4 }],
             down,
-            ring: vec![0; ring_rows * width * 8],
-            ring_rows,
-            rows: Vec::with_capacity(ring_rows),
-            next: 0,
-            sums: vec![0; width * 4],
-            out: vec![0; width * height * 4],
+            out: Vec::new(),
         }
     }
 
-    fn push(&mut self, y: usize, lanes: &[i16]) {
-        let len = self.width * 4;
-        let slot = (y % self.ring_rows) * len * 2;
-        let filtered = &mut self.ring[slot..slot + len * 2];
+    fn push(&mut self, passes: &AlphaPasses, lanes: &[i16]) -> Result<(), ResizeError> {
+        let filtered = self.down.slot();
         match &self.across {
-            Some(across) => (self.passes.across)(&across.taps, &across.whole, lanes, filtered),
+            Some(across) => (passes.across)(&across.taps, &across.whole, lanes, filtered),
             None => {
-                let (coarse, fine) = filtered.split_at_mut(len);
+                let (coarse, fine) = filtered.split_at_mut(self.width * 4);
                 for ((coarse, fine), &lane) in coarse.iter_mut().zip(fine).zip(lanes) {
                     (*coarse, *fine) = split_ring(whole_tap(lane));
                 }
             }
         }
-        let Some(AlphaTaps { taps, whole }) = &self.down else {
-            let (coarse, fine) = self.ring[slot..slot + len * 2].split_at(len);
-            for ((sum, &coarse), &fine) in self.sums.iter_mut().zip(coarse).zip(fine) {
-                *sum = ring_to_sum(coarse, fine);
-            }
-            (self.passes.unpremultiply)(&self.sums, &mut self.out[y * len..][..len]);
-            return;
-        };
-        while self.next < self.height {
-            let start = taps.starts[self.next];
-            if start + taps.len > y + 1 {
-                break;
-            }
-            self.rows.clear();
-            self.rows
-                .extend((start..start + taps.len).map(|r| (r % self.ring_rows) * len * 2));
-            let weights = &taps.weights[self.next * taps.len..][..taps.len];
-            let whole = whole.get(self.next).map(|&k| self.rows[usize::from(k)]);
-            (self.passes.down)(&self.ring, &self.rows, weights, whole, &mut self.sums);
-            (self.passes.unpremultiply)(&self.sums, &mut self.out[self.next * len..][..len]);
-            self.next += 1;
-        }
+        let len = self.width * 4;
+        self.down.push(passes.accumulate, |y, finished| {
+            let sums = match finished {
+                Finished::Row(row) => {
+                    let (coarse, fine) = row.split_at(len);
+                    for ((sum, &coarse), &fine) in self.sums.iter_mut().zip(coarse).zip(fine) {
+                        *sum = ring_to_sum(coarse, fine);
+                    }
+                    &self.sums
+                }
+                Finished::Window {
+                    ring,
+                    rows,
+                    weights,
+                    whole,
+                } => {
+                    (passes.down)(ring, rows, weights, whole, &mut self.sums);
+                    &self.sums
+                }
+                Finished::Sums(sums) => {
+                    let (coarse, fine) = sums.split_at_mut(len);
+                    for (coarse, &mut fine) in coarse.iter_mut().zip(fine) {
+                        *coarse = join_sums(*coarse, fine);
+                    }
+                    &*coarse
+                }
+            };
+            let row = picture_row(&mut self.out, self.height * len, y, len);
+            (passes.unpremultiply)(sums, row);
+            Ok(())
+        })
     }
 
     fn finish(self) -> RgbaImage {
@@ -343,8 +344,8 @@ impl Target {
 /// neighbours. A pixel that comes out fully transparent is all zeros.
 ///
 /// No source row is kept after [`push`](Self::push) returns. For each size the
-/// resize holds the weights, as many filtered rows as its filter is high, and
-/// the picture.
+/// resize holds the weights, a few rows, at most as many as its filter is high,
+/// and the picture.
 ///
 /// ```
 /// use image_resize_turbo::{ResizeOptions, TranslucentResize};
@@ -389,7 +390,7 @@ impl TranslucentResize {
             pushed: 0,
             targets: sizes
                 .iter()
-                .map(|&size| Target::new(passes, source, size))
+                .map(|&size| Target::new(source, size))
                 .collect(),
             lanes: vec![0; source.0 as usize * 4],
         })
@@ -418,7 +419,7 @@ impl TranslucentResize {
         }
         (self.passes.premultiply)(row, &mut self.lanes);
         for target in &mut self.targets {
-            target.push(self.pushed as usize, &self.lanes);
+            target.push(&self.passes, &self.lanes)?;
         }
         self.pushed += 1;
         Ok(())

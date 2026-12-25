@@ -52,6 +52,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod alpha;
+mod down;
 mod error;
 mod kernel;
 mod memory;

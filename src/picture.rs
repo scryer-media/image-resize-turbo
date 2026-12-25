@@ -116,7 +116,16 @@ impl<'a> ImageView<'a> {
             PixelLayout::Rgb => true,
             PixelLayout::Rgba => self
                 .rows()
-                .all(|row| row.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255)),
+                // The alphas of a few pixels at once, which is a vector of
+                // them or two for the compiler.
+                .all(|row| {
+                    let (chunks, rest) = row.as_chunks::<64>();
+                    let least = |pixels: &[u8]| {
+                        let alphas = pixels.as_chunks::<4>().0.iter().map(|pixel| pixel[3]);
+                        alphas.fold(255, |all, alpha| all & alpha)
+                    };
+                    chunks.iter().all(|chunk| least(chunk) == 255) && least(rest) == 255
+                }),
         }
     }
 

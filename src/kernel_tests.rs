@@ -5,7 +5,7 @@ use crate::{
     SinkError, TranslucentResize,
     opaque::{
         across_scalar, down_scalar, pair_row_scalar, rgb_to_rgba_scalar,
-        single::{across, down, pair_row, widen},
+        single::{across, down, pair_row, plane, widen},
     },
     taps::fixed_taps,
 };
@@ -55,6 +55,38 @@ pub(crate) fn picture_with(width: u32, height: u32, alpha: impl Fn(u32, u32) -> 
         }
     }
     bytes
+}
+
+/// A row of a plane is filtered by every kernel as the portable code does it,
+/// for windows that end on a whole step, a half and none, and outputs that are
+/// not a multiple of four.
+#[test]
+fn kernels_filter_a_plane_as_the_portable_code_does() {
+    for (from, to) in [
+        (2000, 250),
+        (500, 249),
+        (203, 101),
+        (203, 406),
+        (1000, 71),
+        (99, 98),
+        (9, 7),
+        (5, 2),
+        (3, 10),
+        (1, 6),
+    ] {
+        for source in [
+            picture(from, 1).iter().step_by(4).copied().collect(),
+            vec![255; from as usize],
+            (0..from).map(|x| (x / 7 % 2 * 255) as u8).collect(),
+        ] {
+            let source: Vec<u8> = source;
+            let plain = plane(Kernel::Portable, from, to, &source);
+            for kernel in Kernel::available() {
+                let fast = plane(kernel, from, to, &source);
+                assert_eq!(fast, plain, "{} {from} to {to}", kernel.name());
+            }
+        }
+    }
 }
 
 /// Every vector kernel this CPU can run does the portable passes' integer

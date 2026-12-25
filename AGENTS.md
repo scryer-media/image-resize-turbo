@@ -14,7 +14,8 @@ of three lobes, in fixed point. It takes a picture whole or a row at a time.
   `error.rs` hold the types they take and give.
 - `src/taps.rs` makes the filter weights. `src/opaque.rs`, `src/alpha.rs` and
   `src/plane.rs` are the three resizes with their portable passes, and the
-  vector passes are in the folders `src/opaque/` and `src/alpha/`.
+  vector passes are in the folders `src/opaque/`, `src/alpha/` and `src/down/`.
+  `src/down.rs` is the pass over the height that they share.
   `src/kernel.rs` asks which of them the CPU can run.
 - `src/memory.rs` works out what a resize may hold, and refuses sizes.
 - `src/reference.rs` is a resize in `f64` that the tests compare with.

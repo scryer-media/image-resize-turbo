@@ -4,9 +4,10 @@
 
 use crate::{
     ResizeError, ResizeOptions,
+    down::Down,
     memory::{self, Kind},
-    opaque::{RING_BIAS, RING_BITS, narrow_ring, ring_to_byte},
-    taps::{FixedTaps, fixed_taps},
+    opaque::{Passes, bytes_to_ring, finish_row},
+    taps::{FixedTaps, Layout, WEIGHT_BITS, shared_taps},
 };
 
 /// A resize of a single plane of one byte a pixel, fed a row at a time: a grey
@@ -31,16 +32,13 @@ use crate::{
 #[must_use]
 pub struct PlaneResize {
     from: (usize, usize),
-    width: usize,
-    height: usize,
+    to: (u32, u32),
+    passes: Passes,
+    /// None when the width stays.
     across: Option<FixedTaps>,
-    down: Option<FixedTaps>,
-    down_pass: fn(&[i16], &[usize], &[i16], &mut [u8]),
-    ring: Vec<i16>,
-    ring_rows: usize,
-    rows: Vec<usize>,
+    /// None when the size stays, and the rows are handed over as they are.
+    down: Option<Down>,
     pushed: usize,
-    next: usize,
     out: Vec<u8>,
 }
 
@@ -76,23 +74,18 @@ impl PlaneResize {
         options: &ResizeOptions,
     ) -> Result<Self, ResizeError> {
         memory::check(kind, from, std::iter::once(to), options)?;
-        let across = (from.0 != to.0).then(|| fixed_taps(from.0, to.0, true));
-        let down = (from.1 != to.1).then(|| fixed_taps(from.1, to.1, false));
-        let ring_rows = down.as_ref().map_or(1, |taps| taps.len);
-        let width = to.0 as usize;
+        // What the weights are made from is gone before the rows are there.
+        let across = (from.0 != to.0).then(|| shared_taps(from.0, to.0, Layout::Fours));
+        let down =
+            (from != to).then(|| Down::new((from.1, to.1), to.0 as usize, WEIGHT_BITS, false));
         Ok(Self {
             from: (from.0 as usize, from.1 as usize),
-            width,
-            height: to.1 as usize,
+            to,
+            passes: options.kernel().passes(),
             across,
+            out: vec![0; if down.is_some() { to.0 as usize } else { 0 }],
             down,
-            down_pass: options.kernel().passes().down,
-            ring: vec![0; ring_rows * width],
-            ring_rows,
-            rows: Vec::with_capacity(ring_rows),
             pushed: 0,
-            next: 0,
-            out: vec![0; width],
         })
     }
 
@@ -110,58 +103,27 @@ impl PlaneResize {
                 actual: source.len(),
             });
         }
-        let y = self.pushed;
-        if y == self.from.1 {
+        if self.pushed == self.from.1 {
             return Err(ResizeError::RowCount {
                 expected: self.from.1 as u32,
-                pushed: (y as u32).saturating_add(1),
+                pushed: (self.pushed as u32).saturating_add(1),
             });
         }
         self.pushed += 1;
-        let filtered = &mut self.ring[(y % self.ring_rows) * self.width..][..self.width];
-        match &self.across {
-            Some(taps) => {
-                for ((out, &start), weights) in filtered
-                    .iter_mut()
-                    .zip(&taps.starts)
-                    .zip(taps.weights.chunks_exact(taps.len))
-                {
-                    let sum = source[start..][..taps.len]
-                        .iter()
-                        .zip(weights)
-                        .map(|(&byte, &weight)| i32::from(byte) * i32::from(weight))
-                        .sum();
-                    *out = narrow_ring(sum);
-                }
-            }
-            None => {
-                for (out, &byte) in filtered.iter_mut().zip(source) {
-                    *out = ((i32::from(byte) << RING_BITS) - RING_BIAS) as i16;
-                }
-            }
-        }
-        let Some(taps) = &self.down else {
-            for (out, &sample) in self.out.iter_mut().zip(&*filtered) {
-                *out = ring_to_byte(sample);
-            }
-            put(&self.out);
-            self.next += 1;
+        let Some(down) = &mut self.down else {
+            put(source);
             return Ok(());
         };
-        while self.next < self.height {
-            let start = taps.starts[self.next];
-            if start + taps.len > self.pushed {
-                break;
-            }
-            self.rows.clear();
-            self.rows
-                .extend((start..start + taps.len).map(|y| (y % self.ring_rows) * self.width));
-            let weights = &taps.weights[self.next * taps.len..][..taps.len];
-            (self.down_pass)(&self.ring, &self.rows, weights, &mut self.out);
-            put(&self.out);
-            self.next += 1;
+        let filtered = down.slot();
+        match &self.across {
+            Some(taps) => (self.passes.plane)(taps, source, filtered),
+            None => bytes_to_ring::<1, 1>(source, filtered),
         }
-        Ok(())
+        down.push(self.passes.accumulate, |_, finished| {
+            finish_row(&self.passes, finished, &mut self.out);
+            put(&self.out);
+            Ok(())
+        })
     }
 
     /// Checks that the resize is complete.
@@ -185,7 +147,7 @@ impl std::fmt::Debug for PlaneResize {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PlaneResize")
             .field("from", &self.from)
-            .field("to", &(self.width, self.height))
+            .field("to", &self.to)
             .field("pushed", &self.pushed)
             .finish_non_exhaustive()
     }
