@@ -26,6 +26,9 @@ cargo xtask ci <check>...
           the same tests once for each kernel this CPU can run
   harness checks every kernel this CPU can run against the portable one, on
           larger pictures and built for release
+  android compiles the crate for Android, on 64-bit and 32-bit Arm and on
+          x86-64, for which those targets have to be installed
+  ios     compiles the crate for iOS and for its simulators, the same way
   miri    runs tests of the portable code in Miri, for which the nightly
           compiler has to be installed
   asan    runs the tests with AddressSanitizer, with the same compiler";
@@ -150,6 +153,8 @@ pub fn ci(args: impl Iterator<Item = String>) -> ExitCode {
             "clippy" => all(CLIPPY),
             "docs" => all(DOCS),
             "msrv" => msrv(),
+            "android" => compiles_for(ANDROID),
+            "ios" => compiles_for(IOS),
             "test" => all(TEST),
             "doctests" => all(&TEST[1..]),
             "test-levels" => test_levels(),
@@ -171,6 +176,33 @@ pub fn ci(args: impl Iterator<Item = String>) -> ExitCode {
         eprintln!("ci: failed: {}", failed.join(", "));
         ExitCode::FAILURE
     }
+}
+
+/// The Android targets a phone, a tablet or an emulator runs.
+const ANDROID: &[&str] = &[
+    "aarch64-linux-android",
+    "armv7-linux-androideabi",
+    "x86_64-linux-android",
+];
+
+/// The iOS targets: a device, and the simulators of both kinds of Mac.
+const IOS: &[&str] = &[
+    "aarch64-apple-ios",
+    "aarch64-apple-ios-sim",
+    "x86_64-apple-ios",
+];
+
+/// Compiles the library for each of `targets`, also after one failed. Nothing
+/// is linked, so this needs the targets of the compiler and no more, unless
+/// the build assembles code for them.
+fn compiles_for(targets: &[&str]) -> bool {
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut passed = true;
+    for target in targets {
+        let args = ["check", "--locked", "--lib", "--target", target];
+        passed &= run(Command::new(&cargo).args(args), &args);
+    }
+    passed
 }
 
 /// Runs every step, also after one failed, and says whether all passed.
