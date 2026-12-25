@@ -1,0 +1,47 @@
+/target
+/target-*/
+.DS_Store
+**/.DS_Store
+._*
+.idea
+
+# Local CI/release artifacts
+/.ci-*.txt
+/dist/
+/package/
+/logs/
+
+# Rust profiling/coverage
+/coverage/
+*.profraw
+*.profdata
+/perf.data*
+/*.trace/
+
+# Local environment/secrets
+.env
+.env.*
+!.env.example
+
+# Raw benchmark evidence belongs in an external local archive.
+/docs/**/*.json
+/docs/**/*.json.zst
+/docs/**/*.csv
+/docs/**/*.tsv
+/docs/**/*.tar.gz
+/docs/**/*.log
+
+# Local worktrees.
+/.worktrees/
+
+# What a desktop, an editor or a patch tool leaves behind.
+Thumbs.db
+desktop.ini
+*~
+.#*
+*.swp
+*.swo
+*.bak
+*.orig
+*.rej
+*.tmp

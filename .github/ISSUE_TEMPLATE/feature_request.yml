@@ -1,0 +1,19 @@
+name: Feature request
+description: Something the resize should do that it does not.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need and why
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope check
+      description: >
+        This crate resizes pictures of 8 bits a channel with one filter. Say how
+        what you are asking for fits that.
+    validations:
+      required: true

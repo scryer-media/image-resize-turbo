@@ -1,0 +1,75 @@
+[package]
+name = "image-resize-turbo"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.94"
+
+description = "Lanczos image resizing in Rust, whole or a few rows at a time"
+repository = "https://github.com/scryer-media/image-resize-turbo"
+readme = "README.md"
+keywords = ["image", "resize", "lanczos", "thumbnail", "simd"]
+categories = ["multimedia::images"]
+
+# With `include`, Cargo does not read `.gitignore`, so the files that a desktop,
+# an editor or a patch tool leaves under `src` are refused here by name.
+include = [
+    "/src",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+    "/README.md",
+    "/CHANGELOG.md",
+    "!.DS_Store",
+    "!._*",
+    "!Thumbs.db",
+    "!desktop.ini",
+    "!*~",
+    "!.#*",
+    "!*.swp",
+    "!*.swo",
+    "!*.bak",
+    "!*.orig",
+    "!*.rej",
+    "!*.tmp",
+]
+
+[workspace]
+members = ["xtask"]
+resolver = "3"
+
+[dependencies]
+
+# With this cfg the variable IMAGE_RESIZE_TURBO_CPU_LEVEL holds the crate to a
+# kernel, for `cargo xtask ci test-levels`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    "cfg(image_resize_turbo_cpu_level)",
+] }
+
+# The kernels index several arrays by one counter and take a plane or a row per
+# argument.
+[lints.clippy]
+explicit_counter_loop = "allow"
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+
+# No debug information and no incremental cache: both are most of what a
+# build folder holds, and this crate rebuilds in seconds without them.
+[profile.dev]
+debug = false
+strip = "debuginfo"
+incremental = false
+
+[profile.release]
+debug = false
+strip = "debuginfo"
+
+[profile.bench]
+debug = false
+strip = "debuginfo"
+
+# An unoptimized resize is too slow to test with. Debug assertions and
+# overflow checks stay on.
+[profile.dev.package.image-resize-turbo]
+opt-level = 3
